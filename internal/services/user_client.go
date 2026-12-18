@@ -35,7 +35,7 @@ func callUserService(method, path string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("user-service a retourné le status %d", resp.StatusCode)
 	}

@@ -13,8 +13,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func strPtr(s string) *string { return &s }
-
 // ═══════════════════════════════════════════════════════
 // AuthService Tests
 // ═══════════════════════════════════════════════════════
