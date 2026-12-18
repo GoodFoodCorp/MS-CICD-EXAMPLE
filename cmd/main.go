@@ -312,7 +312,9 @@ func main() {
 		port = "8081"
 	}
 	log.Println("Service Auth PRO démarré sur le port " + port)
-	r.Run(":" + port)
+	if err := r.Run(":" + port); err != nil {
+		log.Fatalf("serveur arrêté: %v", err)
+	}
 }
 
 // dropObsoleteTenantSchema supprime les vestiges du modèle Tenant local,
