@@ -36,7 +36,7 @@ var (
 // Only a request coming from one of them may set X-Forwarded-For; anything
 // else is keyed on its own address, so the header cannot be spoofed to dodge
 // the limit.
-var defaultTrustedProxies = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.1/32", "::1/128"}
+var defaultTrustedProxies = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.1/32", "::1/128"} // NOSONAR: loopback and private ranges are the intended defaults
 
 // RateLimits hands out the auth endpoints' limiters. Counters live in Redis
 // when REDIS_URL is set, so the limits hold across replicas; otherwise in
