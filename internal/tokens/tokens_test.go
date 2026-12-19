@@ -103,3 +103,32 @@ func TestIssueRefresh_UniquePerCall(t *testing.T) {
 		t.Fatal("two refresh tokens issued at the same instant must differ")
 	}
 }
+
+func TestMustFromEnv(t *testing.T) {
+	t.Setenv("JWT_SECRET", "s")
+	if got := MustFromEnv(); string(got.AccessSecret) != "s" {
+		t.Fatalf("got %q", got.AccessSecret)
+	}
+	t.Setenv("JWT_SECRET", "")
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected a panic without JWT_SECRET")
+		}
+	}()
+	MustFromEnv()
+}
+
+func TestEnvOrAndNewID(t *testing.T) {
+	t.Setenv("TOKENS_TEST_VAR", "")
+	if envOr("TOKENS_TEST_VAR", "fb") != "fb" {
+		t.Fatal("fallback expected")
+	}
+	t.Setenv("TOKENS_TEST_VAR", "v")
+	if envOr("TOKENS_TEST_VAR", "fb") != "v" {
+		t.Fatal("env value expected")
+	}
+	a, b := newID(), newID()
+	if len(a) != 32 || a == b {
+		t.Fatalf("ids must be unique 32-char hex: %q %q", a, b)
+	}
+}
