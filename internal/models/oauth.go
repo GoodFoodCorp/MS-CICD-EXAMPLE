@@ -5,11 +5,11 @@ import "time"
 // OAuthAccount lie un compte externe (Google, Microsoft…) à un utilisateur
 // local. Un même utilisateur peut en lier plusieurs.
 type OAuthAccount struct {
-	ID             uint      `gorm:"primaryKey"`
-	UserID         string    `gorm:"index;not null"`
-	Provider       string    `gorm:"index:idx_provider_subject,unique;not null"`
-	ProviderUserID string    `gorm:"index:idx_provider_subject,unique;not null"`
-	Email          string    `gorm:"not null"`
+	ID             uint   `gorm:"primaryKey"`
+	UserID         string `gorm:"index;not null"`
+	Provider       string `gorm:"index:idx_provider_subject,unique;not null"`
+	ProviderUserID string `gorm:"index:idx_provider_subject,unique;not null"`
+	Email          string `gorm:"not null"`
 	CreatedAt      time.Time
 }
 

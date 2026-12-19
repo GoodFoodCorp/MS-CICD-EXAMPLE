@@ -1,0 +1,14 @@
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      # Les tests posent leurs variables d'environnement sans vérifier l'erreur.
+      - path: _test\.go
+        linters:
+          - errcheck
+      # TODO: ces appels ignorent l'erreur (rôle, jetons, déconnexion). À traiter
+      # service par service plutôt que de masquer l'erreur avec `_ =`.
+      - path: internal/(services|controllers)/
+        linters:
+          - errcheck

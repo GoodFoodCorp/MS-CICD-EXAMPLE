@@ -13,8 +13,11 @@ type AuthRepository interface {
 	FindByEmail(email string, tenantID string) (*models.User, error)
 	FindUserByID(userID string) (*models.User, error)
 	FindGlobalByEmail(email string) (*models.User, error)
-	FindAll(page int, limit int) ([]models.User, int64, error)
+	// FindAll lists users with their roles, newest first; search filters on
+	// the email (case-insensitive substring).
+	FindAll(page int, limit int, search string) ([]models.User, int64, error)
 	DeleteUser(userID string) error
+	PurgeDeletedUsers() (int64, error)
 
 	// Tokens
 	CreateRefreshToken(token *models.RefreshToken) error
@@ -43,10 +46,45 @@ type AuthRepository interface {
 	AssignRoleToUser(userID string, roleID uint) error
 	RemoveRoleFromUser(userID string, roleID uint) error
 	GetUserRoles(userID string) ([]models.Role, error)
+	// SetUserAccess makes roleID the user's only role and tenantID their
+	// restaurant, and revokes their sessions so the change applies at once.
+	SetUserAccess(userID string, roleID uint, tenantID *string) error
 }
 
 type authRepo struct {
 	db *gorm.DB
+}
+
+// DeleteUser erases the account for good (RGPD right to erasure): the row
+// and everything tied to it. A soft delete would keep the email and the
+// password hash, and block a new sign-up with the same address.
+func (r *authRepo) DeleteUser(userID string) error {
+	return r.db.Transaction(func(tx *gorm.DB) error { return eraseUsers(tx, "id = ?", userID) })
+}
+
+// PurgeDeletedUsers erases the accounts an earlier version only marked as
+// deleted. Idempotent; run at start-up.
+func (r *authRepo) PurgeDeletedUsers() (int64, error) {
+	var purged int64
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		res := tx.Unscoped().Model(&models.User{}).Where("deleted_at IS NOT NULL").Count(&purged)
+		if res.Error != nil || purged == 0 {
+			return res.Error
+		}
+		return eraseUsers(tx, "deleted_at IS NOT NULL")
+	})
+	return purged, err
+}
+
+func eraseUsers(tx *gorm.DB, where string, args ...any) error {
+	ids := tx.Unscoped().Model(&models.User{}).Select("id").Where(where, args...)
+	for _, dependent := range []any{&models.UserRole{}, &models.RefreshToken{}, &models.EmailVerificationToken{},
+		&models.PasswordResetToken{}, &models.OAuthAccount{}} {
+		if err := tx.Unscoped().Where("user_id IN (?)", ids).Delete(dependent).Error; err != nil {
+			return err
+		}
+	}
+	return tx.Unscoped().Where(where, args...).Delete(&models.User{}).Error
 }
 
 func NewAuthRepository(db *gorm.DB) AuthRepository {

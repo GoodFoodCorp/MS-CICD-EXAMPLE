@@ -3,14 +3,62 @@ package controllers
 import (
 	"auth-service/internal/models"
 	"auth-service/internal/services"
+	"errors"
 	"net/http"
-	"os"
 
 	"github.com/gin-gonic/gin"
 )
 
 type AuthController struct {
 	service services.AuthService
+}
+
+// UpgradeToDelivery grants the courier role to the authenticated user (mobile
+// courier sign-up).
+func (ctrl *AuthController) UpgradeToDelivery(c *gin.Context) {
+	if err := ctrl.service.UpgradeToDelivery(c.GetString("userID")); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "Compte livreur activé"})
+}
+
+// ChangePassword is the mobile flavour of PUT /api/user/me/password: the app
+// does not send a confirmation field, so the new password confirms itself.
+func (ctrl *AuthController) ChangePassword(c *gin.Context) {
+	var body struct {
+		CurrentPassword string `json:"current_password" binding:"required"`
+		NewPassword     string `json:"new_password" binding:"required,min=8"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Les deux mots de passe sont obligatoires"})
+		return
+	}
+	req := &models.ChangePasswordRequest{
+		CurrentPassword: body.CurrentPassword,
+		NewPassword:     body.NewPassword,
+		ConfirmPassword: body.NewPassword,
+	}
+	if err := ctrl.service.ChangePassword(c.GetString("userID"), req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "Mot de passe modifié"})
+}
+
+// DeleteAccount deletes the caller's account. The password is required: a
+// stolen session alone must never be enough to destroy an account.
+func (ctrl *AuthController) DeleteAccount(c *gin.Context) {
+	var req models.DeleteAccountRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Le mot de passe est obligatoire"})
+		return
+	}
+	if err := ctrl.service.DeleteAccount(c.GetString("userID"), &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "Compte supprimé"})
 }
 
 func NewAuthController(service services.AuthService) *AuthController {
@@ -53,15 +101,29 @@ func (ctrl *AuthController) VerifyEmail(c *gin.Context) {
 func (ctrl *AuthController) Register(c *gin.Context) {
 	var req models.RegisterRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": bindingMessage(err)})
 		return
 	}
 	userID, err := ctrl.service.RegisterUser(&req)
-	if err != nil {
+	var refused services.InputError
+	switch {
+	case errors.Is(err, services.ErrEmailTaken):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
+	case errors.As(err, &refused):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	case err != nil:
+		internalError(c, err)
+		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"message": "Compte créé. Veuillez vérifier vos emails.", "user_id": userID})
+	// The client signs in at once, or tells the user to open the email first.
+	verify := services.EmailVerificationRequired()
+	message := "Compte créé."
+	if verify {
+		message = "Compte créé. Confirmez votre adresse email pour vous connecter."
+	}
+	c.JSON(http.StatusCreated, gin.H{"message": message, "user_id": userID, "email_verification_required": verify})
 }
 
 // @Summary      Login user
@@ -77,7 +139,7 @@ func (ctrl *AuthController) Register(c *gin.Context) {
 func (ctrl *AuthController) Login(c *gin.Context) {
 	var req models.LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": bindingMessage(err)})
 		return
 	}
 	accessToken, refreshToken, err := ctrl.service.LoginUser(&req)
@@ -85,9 +147,7 @@ func (ctrl *AuthController) Login(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
-	isSecure := os.Getenv("ENV") == "production"
-	c.SetCookie("auth_token", accessToken, 900, "/", "", isSecure, true)
-	c.SetCookie("refresh_token", refreshToken, 604800, "/api/auth/refresh", "", isSecure, true)
+	setSessionCookies(c, accessToken, refreshToken)
 	// Tokens also returned in the body so non-browser clients (mobile app,
 	// WebSocket handshake) can use the Authorization: Bearer scheme.
 	c.JSON(http.StatusOK, gin.H{
@@ -126,9 +186,7 @@ func (ctrl *AuthController) Refresh(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "Expired"})
 		return
 	}
-	isSecure := os.Getenv("ENV") == "production"
-	c.SetCookie("auth_token", newA, 900, "/", "", isSecure, true)
-	c.SetCookie("refresh_token", newR, 604800, "/api/auth/refresh", "", isSecure, true)
+	setSessionCookies(c, newA, newR)
 	c.JSON(200, gin.H{
 		"message":       "Refreshed",
 		"access_token":  newA,
@@ -158,8 +216,7 @@ func (ctrl *AuthController) Logout(c *gin.Context) {
 	if rt != "" {
 		ctrl.service.LogoutUser(rt)
 	}
-	c.SetCookie("auth_token", "", -1, "/", "", false, true)
-	c.SetCookie("refresh_token", "", -1, "/api/auth/refresh", "", false, true)
+	clearSessionCookies(c)
 	c.JSON(200, gin.H{"message": "Logged out"})
 }
 
@@ -175,15 +232,14 @@ func (ctrl *AuthController) Logout(c *gin.Context) {
 func (ctrl *AuthController) ForgotPassword(c *gin.Context) {
 	var req models.ForgotPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": bindingMessage(err)})
+		return
+	}
+	if _, err := ctrl.service.ForgotPassword(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	token, err := ctrl.service.ForgotPassword(&req)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	c.JSON(200, gin.H{"message": "Email envoyé", "dev_token": token})
+	c.JSON(200, gin.H{"message": "Email envoyé"})
 }
 
 // @Summary      Reset password
@@ -198,7 +254,7 @@ func (ctrl *AuthController) ForgotPassword(c *gin.Context) {
 func (ctrl *AuthController) ResetPassword(c *gin.Context) {
 	var req models.ResetPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
+		c.JSON(400, gin.H{"error": bindingMessage(err)})
 		return
 	}
 	if err := ctrl.service.ResetPassword(&req); err != nil {
@@ -211,9 +267,7 @@ func (ctrl *AuthController) ResetPassword(c *gin.Context) {
 		ctrl.service.LogoutUser(rt)
 	}
 
-	isSecure := os.Getenv("ENV") == "production"
-	c.SetCookie("auth_token", "", -1, "/", "", isSecure, true)
-	c.SetCookie("refresh_token", "", -1, "/api/auth/refresh", "", isSecure, true)
+	clearSessionCookies(c)
 
 	c.JSON(200, gin.H{"message": "Votre mot de passe a été réinitialisé avec succès."})
 }

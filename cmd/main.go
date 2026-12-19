@@ -8,6 +8,7 @@ import (
 	"auth-service/internal/repository"
 	"auth-service/internal/seeder"
 	"auth-service/internal/services"
+	"auth-service/internal/tokens"
 	"log"
 	"net/http"
 	"os"
@@ -39,15 +40,21 @@ func main() {
 		log.Println("Info: Pas de fichier .env trouvé, lecture des vars système")
 	}
 
+	// Fail fast: without signing material no request can ever be authenticated.
+	if _, err := tokens.FromEnv(); err != nil {
+		log.Fatalf("configuration JWT invalide: %v", err)
+	}
+
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		log.Println("WARNING: DATABASE_URL non définie, l'app démarre sans DB")
+		log.Fatal("DATABASE_URL non définie : aucun compte ne peut être lu")
 	}
 
 	var db *gorm.DB
 
-	// Connexion DB avec retry en goroutine pour ne pas bloquer le démarrage HTTP
-	// Le serveur démarre immédiatement, les endpoints retournent 503 si DB pas prête
+	// Connexion DB avec retry (la base peut démarrer après le service). Le
+	// serveur n'ouvre qu'une fois la base jointe : sans elle, ses dépôts
+	// resteraient vides pour toujours et chaque connexion planterait.
 	dbReady := make(chan struct{})
 
 	go func() {
@@ -71,6 +78,11 @@ func main() {
 						log.Printf("[WARNING] Echec migration DB: %v", migrateErr)
 					} else {
 						dropObsoleteTenantSchema(db)
+						if purged, purgeErr := repository.NewAuthRepository(db).PurgeDeletedUsers(); purgeErr != nil {
+							log.Printf("[WARNING] Purge des comptes supprimés: %v", purgeErr)
+						} else if purged > 0 {
+							log.Printf("[OK] %d compte(s) supprimé(s) effacé(s) définitivement", purged)
+						}
 						if seedErr := seeder.Seed(db); seedErr != nil {
 							log.Printf("[WARNING] Echec seeder: %v", seedErr)
 						}
@@ -93,20 +105,15 @@ func main() {
 		close(dbReady)
 	}()
 
-	// Attendre max 3s pour que la DB soit prête avant de démarrer
-	// Si pas prête, le serveur démarre quand même (endpoints retourneront 503)
-	select {
-	case <-dbReady:
-		log.Println("[OK] DB prête au démarrage du serveur")
-	case <-time.After(3 * time.Second):
-		log.Println("[INFO] DB pas encore prête, démarrage serveur en mode dégradé")
+	// Attendre la base (30 tentatives, ~60 s). Injoignable : on s'arrête, et
+	// Docker / Kubernetes relancent le conteneur plutôt que de servir à vide.
+	<-dbReady
+	if db == nil {
+		log.Fatalf("DB inaccessible au démarrage : arrêt pour être relancé")
 	}
+	log.Println("[OK] DB prête au démarrage du serveur")
 
-	// Initialiser les repositories (nil si DB pas connectée)
-	var authRepo repository.AuthRepository
-	if db != nil {
-		authRepo = repository.NewAuthRepository(db)
-	}
+	authRepo := repository.NewAuthRepository(db)
 
 	emailService := services.NewEmailService()
 
@@ -124,6 +131,11 @@ func main() {
 	roleController := controllers.NewRoleController(roleService)
 
 	r := gin.Default()
+	// The client IP (rate limiting, logs) may only come from X-Forwarded-For
+	// when the request was relayed by the ingress, never from the client itself.
+	if err := r.SetTrustedProxies(middleware.TrustedProxies()); err != nil {
+		log.Fatalf("TRUSTED_PROXIES invalide: %v", err)
+	}
 
 	// Swagger / Scalar documentation
 	r.GET("/api-docs/swagger.json", func(c *gin.Context) {
@@ -172,7 +184,7 @@ func main() {
 </html>`)
 	})
 
-	limitMiddleware := middleware.RateLimitMiddleware()
+	limits := middleware.NewRateLimits()
 
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "OK", "uptime": "Running"})
@@ -204,24 +216,29 @@ func main() {
 	})
 
 	authGroup := r.Group("/api/auth")
-	authGroup.Use(limitMiddleware)
 	{
-		authGroup.POST("/register", authController.Register)
-		authGroup.POST("/login", authController.Login)
-		authGroup.GET("/verify-email", authController.VerifyEmail)
+		authGroup.POST("/register", limits.Sensitive, authController.Register)
+		authGroup.POST("/login", limits.Sensitive, limits.Account, authController.Login)
+		authGroup.GET("/verify-email", limits.Sensitive, authController.VerifyEmail)
 
-		authGroup.POST("/refresh", authController.Refresh)
-		authGroup.POST("/logout", authController.Logout)
-		authGroup.POST("/forgot-password", authController.ForgotPassword)
-		authGroup.POST("/reset-password", authController.ResetPassword)
+		authGroup.POST("/refresh", limits.Session, authController.Refresh)
+		authGroup.POST("/logout", limits.Session, authController.Logout)
+		authGroup.POST("/forgot-password", limits.Sensitive, limits.Account, authController.ForgotPassword)
+		authGroup.POST("/reset-password", limits.Sensitive, authController.ResetPassword)
 
 		// Connexion via un fournisseur externe (Google, Microsoft).
 		// 'providers' est déclaré avant ':provider' : sinon la route
 		// paramétrée capterait le mot littéral.
-		authGroup.GET("/oauth/providers", oauthController.Providers)
-		authGroup.GET("/oauth/:provider", oauthController.Start)
-		authGroup.GET("/oauth/:provider/callback", oauthController.Callback)
+		authGroup.GET("/oauth/providers", limits.Session, oauthController.Providers)
+		authGroup.GET("/oauth/:provider", limits.Session, oauthController.Start)
+		authGroup.GET("/oauth/:provider/callback", limits.Session, oauthController.Callback)
 	}
+
+	protectedAuth := r.Group("/api/auth")
+	protectedAuth.Use(middleware.AuthMiddleware())
+	protectedAuth.POST("/upgrade-to-delivery", authController.UpgradeToDelivery)
+	protectedAuth.POST("/change-password", authController.ChangePassword)
+	protectedAuth.DELETE("/account", authController.DeleteAccount)
 
 	protected := r.Group("/api/user")
 	protected.Use(middleware.AuthMiddleware())
@@ -231,8 +248,9 @@ func main() {
 		protected.DELETE("/me", profileController.DeleteAccount)
 	}
 
-	// ── Endpoints internes (service-to-service, pas de JWT) ──
+	// ── Endpoints internes (service-to-service, clé X-Service-Key) ──
 	internalGroup := r.Group("/internal")
+	internalGroup.Use(middleware.RequireServiceKey())
 	{
 		internalGroup.GET("/users", func(c *gin.Context) {
 			page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
@@ -243,7 +261,7 @@ func main() {
 			if limit < 1 || limit > 100 {
 				limit = 10
 			}
-			users, total, err := userAdminService.GetAllUsers(page, limit)
+			users, total, err := userAdminService.GetAllUsers(page, limit, "")
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Erreur serveur"})
 				return
@@ -277,6 +295,7 @@ func main() {
 		adminGroup.POST("/promote", adminController.MakeAdmin)
 		adminGroup.GET("/users", adminController.GetAllUsers)
 		adminGroup.GET("/users/:id", adminController.GetUserByID)
+		adminGroup.PUT("/users/:id/role", adminController.SetUserAccess)
 		adminGroup.GET("/search", adminController.GetUserByEmail)
 
 		// Gestion des rôles
@@ -293,7 +312,9 @@ func main() {
 		port = "8081"
 	}
 	log.Println("Service Auth PRO démarré sur le port " + port)
-	r.Run(":" + port)
+	if err := r.Run(":" + port); err != nil {
+		log.Fatalf("serveur arrêté: %v", err)
+	}
 }
 
 // dropObsoleteTenantSchema supprime les vestiges du modèle Tenant local,
