@@ -1,3 +1,5 @@
+> **Document historique.** Cette architecture (AWS, Terraform, Docker Hub) n'est plus utilisée. Le service est maintenant construit par `ci-template` et déployé par GitOps (Argo CD, dépôt `k3s-gitops`) sur le cluster k3s. Les dossiers `terraform/`, `k8s/` et `scripts/` ont été supprimés.
+
 # 🏗️ Architecture - Auth Service CI/CD
 
 ## 📋 Vue d'ensemble

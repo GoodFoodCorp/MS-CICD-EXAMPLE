@@ -179,7 +179,7 @@ func (s *oauthService) ExchangeCode(provider, code string) (*models.OAuthProfile
 	if err != nil {
 		return nil, fmt.Errorf("échange du code impossible : %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	var token tokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&token); err != nil {
@@ -241,7 +241,7 @@ func (s *oauthService) fetchUserInfo(cfg providerConfig, accessToken string) (*m
 	if err != nil {
 		return nil, fmt.Errorf("profil illisible : %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("le fournisseur a renvoyé %d", resp.StatusCode)

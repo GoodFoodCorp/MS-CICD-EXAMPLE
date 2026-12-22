@@ -3,6 +3,7 @@ package tests
 import (
 	"auth-service/internal/controllers"
 	"auth-service/internal/models"
+	"auth-service/internal/services"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -39,7 +40,7 @@ func TestAuthController_Register_Success(t *testing.T) {
 	mockSrv := new(MockAuthService)
 	router := SetupAuthRouter(mockSrv)
 
-	req := models.RegisterRequest{Email: "test@test.com", Password: "StrongPassword123!", TenantID: "T1"}
+	req := models.RegisterRequest{Email: "test@test.com", Password: "StrongPassword123!"}
 	mockSrv.On("RegisterUser", &req).Return("user-id-123", nil).Once()
 
 	body, _ := json.Marshal(req)
@@ -50,6 +51,31 @@ func TestAuthController_Register_Success(t *testing.T) {
 	router.ServeHTTP(w, httpReq)
 	assert.Equal(t, http.StatusCreated, w.Code)
 	assert.Contains(t, w.Body.String(), "user_id")
+}
+
+func TestAuthController_Register_TellsWhetherTheEmailMustBeConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		autoVerify string
+		required   bool
+	}{{"true", false}, {"false", true}, {"", true}} {
+		t.Setenv("AUTO_VERIFY_EMAIL", tc.autoVerify)
+		mockSrv := new(MockAuthService)
+		router := SetupAuthRouter(mockSrv)
+		req := models.RegisterRequest{Email: "verify@test.com", Password: "StrongPassword123!"}
+		mockSrv.On("RegisterUser", &req).Return("user-id-789", nil).Once()
+
+		body, _ := json.Marshal(req)
+		w := httptest.NewRecorder()
+		httpReq, _ := http.NewRequest("POST", "/api/auth/register", bytes.NewBuffer(body))
+		httpReq.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, httpReq)
+
+		var resp struct {
+			Required bool `json:"email_verification_required"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		assert.Equal(t, tc.required, resp.Required, "AUTO_VERIFY_EMAIL=%q", tc.autoVerify)
+	}
 }
 
 func TestAuthController_Register_Success_NoTenant(t *testing.T) {
@@ -98,8 +124,8 @@ func TestAuthController_Register_Conflict(t *testing.T) {
 	mockSrv := new(MockAuthService)
 	router := SetupAuthRouter(mockSrv)
 
-	req := models.RegisterRequest{Email: "dup@test.com", Password: "StrongPassword123!", TenantID: "T1"}
-	mockSrv.On("RegisterUser", &req).Return("", errors.New("cet email est déjà utilisé")).Once()
+	req := models.RegisterRequest{Email: "dup@test.com", Password: "StrongPassword123!"}
+	mockSrv.On("RegisterUser", &req).Return("", services.ErrEmailTaken).Once()
 
 	body, _ := json.Marshal(req)
 	w := httptest.NewRecorder()
@@ -292,7 +318,8 @@ func TestAuthController_ForgotPassword_Success(t *testing.T) {
 
 	router.ServeHTTP(w, httpReq)
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Body.String(), "dev_tok")
+	// The reset token only ever travels by email, never in the response.
+	assert.NotContains(t, w.Body.String(), "dev_tok")
 }
 
 func TestAuthController_ForgotPassword_BadJSON(t *testing.T) {

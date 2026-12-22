@@ -3,14 +3,16 @@ package services
 import (
 	"auth-service/internal/models"
 	"auth-service/internal/repository"
+	"auth-service/internal/tokens"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -26,6 +28,7 @@ type AuthService interface {
 	ResetPassword(req *models.ResetPasswordRequest) error
 	ChangePassword(userID string, req *models.ChangePasswordRequest) error
 	DeleteAccount(userID string, req *models.DeleteAccountRequest) error
+	UpgradeToDelivery(userID string) error
 	LoginWithOAuth(profile *models.OAuthProfile) (string, string, error)
 }
 
@@ -40,17 +43,47 @@ func NewAuthService(repo repository.AuthRepository, email EmailService) AuthServ
 	return &authService{repo: repo, email: email}
 }
 
+// InputError is a refusal caused by what the user typed: its message is
+// meant for them.
+type InputError string
+
+func (e InputError) Error() string { return string(e) }
+
+// ErrEmailTaken: an account already uses this email.
+var ErrEmailTaken = InputError("cet email est déjà utilisé")
+
+// validatePasswordComplex applies the CNIL recommendation for a password
+// protected by a login rate limit: 8+ characters mixing at least three of
+// lower case, upper case, digits and symbols. bcrypt reads 72 bytes at most.
 func validatePasswordComplex(pass string) error {
 	if len(pass) < 8 {
-		return errors.New("le mot de passe doit faire au moins 8 caractères")
+		return InputError("le mot de passe doit faire au moins 8 caractères")
 	}
-	hasNumber := regexp.MustCompile(`[0-9]`).MatchString(pass)
-	hasLetter := regexp.MustCompile(`[a-zA-Z]`).MatchString(pass)
-	if !hasNumber || !hasLetter {
-		return errors.New("le mot de passe doit contenir au moins une lettre et un chiffre")
+	if len(pass) > 72 {
+		return InputError("le mot de passe doit faire au plus 72 caractères")
+	}
+	kinds := 0
+	for _, re := range []*regexp.Regexp{lowerRe, upperRe, digitRe, symbolRe} {
+		if re.MatchString(pass) {
+			kinds++
+		}
+	}
+	if kinds < 3 {
+		return InputError("le mot de passe doit mêler au moins trois types de caractères : minuscules, majuscules, chiffres, symboles")
 	}
 	return nil
 }
+
+var (
+	lowerRe  = regexp.MustCompile(`\p{Ll}`)
+	upperRe  = regexp.MustCompile(`\p{Lu}`)
+	digitRe  = regexp.MustCompile(`[0-9]`)
+	symbolRe = regexp.MustCompile(`[^\p{L}0-9]`)
+)
+
+// NormalizeEmail is how emails are stored and looked up: one account per
+// address, whatever the case or stray spaces.
+func NormalizeEmail(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
 
 func generateTokenString() (string, error) {
 	bytes := make([]byte, 16)
@@ -60,9 +93,13 @@ func generateTokenString() (string, error) {
 	return hex.EncodeToString(bytes), nil
 }
 
+// generateTokens issues a fresh access/refresh pair and stores the refresh
+// token's hash so it can be rotated and revoked.
 func (s *authService) generateTokens(user *models.User) (string, string, error) {
-	secret := []byte(os.Getenv("JWT_SECRET"))
-	// Récupère les rôles de l'utilisateur
+	cfg, err := tokens.FromEnv()
+	if err != nil {
+		return "", "", err
+	}
 	roles, _ := s.repo.GetUserRoles(user.ID)
 	roleNames := make([]string, len(roles))
 	roleSlugs := make([]string, len(roles))
@@ -70,36 +107,39 @@ func (s *authService) generateTokens(user *models.User) (string, string, error) 
 		roleNames[i] = r.Name
 		roleSlugs[i] = r.Slug
 	}
-	accessClaims := jwt.MapClaims{
-		"sub":        user.ID,
+	tenantID := ""
+	if user.TenantID != nil {
+		tenantID = *user.TenantID
+	}
+	now := time.Now()
+	accessToken, err := cfg.IssueAccess(user.ID, map[string]any{
 		"email":      user.Email,
 		"roles":      roleNames,
 		"role_slugs": roleSlugs,
-		"exp":        time.Now().Add(15 * time.Minute).Unix(),
-	}
-	// Si tenant_id est nil, on met une string vide dans le JWT
-	if user.TenantID != nil {
-		accessClaims["tenant_id"] = *user.TenantID
-	} else {
-		accessClaims["tenant_id"] = ""
-	}
-	accessToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, accessClaims).SignedString(secret)
+		"tenant_id":  tenantID,
+	}, now)
 	if err != nil {
 		return "", "", err
 	}
-
-	refreshClaims := jwt.MapClaims{"sub": user.ID, "exp": time.Now().Add(7 * 24 * time.Hour).Unix()}
-	refreshToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, refreshClaims).SignedString(secret)
+	refreshToken, err := cfg.IssueRefresh(user.ID, now)
 	if err != nil {
 		return "", "", err
 	}
-
-	rtModel := &models.RefreshToken{UserID: user.ID, Token: refreshToken, ExpiresAt: time.Now().Add(7 * 24 * time.Hour)}
-	s.repo.CreateRefreshToken(rtModel)
+	stored := &models.RefreshToken{UserID: user.ID, Token: tokens.Hash(refreshToken), ExpiresAt: now.Add(tokens.RefreshTTL)}
+	if err := s.repo.CreateRefreshToken(stored); err != nil {
+		return "", "", err
+	}
 	return accessToken, refreshToken, nil
 }
 
+// EmailVerificationRequired reports whether new accounts must confirm their
+// email before signing in (AUTO_VERIFY_EMAIL=true skips it, for local demos).
+func EmailVerificationRequired() bool {
+	return os.Getenv("AUTO_VERIFY_EMAIL") != "true"
+}
+
 func (s *authService) RegisterUser(req *models.RegisterRequest) (string, error) {
+	req.Email = NormalizeEmail(req.Email)
 	if err := validatePasswordComplex(req.Password); err != nil {
 		return "", err
 	}
@@ -107,7 +147,7 @@ func (s *authService) RegisterUser(req *models.RegisterRequest) (string, error) 
 	// Vérifier si l'email existe déjà (globalement pour les utilisateurs sans tenant)
 	existing, err := s.repo.FindGlobalByEmail(req.Email)
 	if err == nil && existing != nil {
-		return "", errors.New("cet email est déjà utilisé")
+		return "", ErrEmailTaken
 	}
 
 	hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
@@ -117,7 +157,7 @@ func (s *authService) RegisterUser(req *models.RegisterRequest) (string, error) 
 
 	// En dev (AUTO_VERIFY_EMAIL=true), on crée le compte déjà vérifié car
 	// aucun SMTP n'est configuré — le client peut se connecter immédiatement.
-	autoVerify := os.Getenv("AUTO_VERIFY_EMAIL") == "true"
+	autoVerify := !EmailVerificationRequired()
 
 	user := &models.User{
 		Email:           req.Email,
@@ -125,21 +165,13 @@ func (s *authService) RegisterUser(req *models.RegisterRequest) (string, error) 
 		IsEmailVerified: autoVerify,
 	}
 
-	// Si un tenantID est fourni, on l'assigne (utilisateur tenant/restaurant)
-	if req.TenantID != "" {
-		user.TenantID = &req.TenantID
-	}
-
+	// Signing up makes a customer, never restaurant staff: only head office
+	// attaches an account to a restaurant (admin role endpoint).
 	if err := s.repo.CreateUser(user); err != nil {
 		return "", err
 	}
-
-	// Assigner le rôle "user" par défaut aux utilisateurs sans tenant (customers)
-	if req.TenantID == "" {
-		userRole, roleErr := s.repo.FindRoleBySlug("user")
-		if roleErr == nil {
-			s.repo.AssignRoleToUser(user.ID, userRole.ID)
-		}
+	if userRole, roleErr := s.repo.FindRoleBySlug("user"); roleErr == nil {
+		s.repo.AssignRoleToUser(user.ID, userRole.ID)
 	}
 
 	// Si l'email est déjà vérifié (mode dev), pas de token ni d'email à envoyer.
@@ -153,7 +185,9 @@ func (s *authService) RegisterUser(req *models.RegisterRequest) (string, error) 
 		s.repo.CreateEmailVerificationToken(emailToken)
 
 		go func() {
-			s.email.SendVerificationEmail(user.Email, token)
+			if err := s.email.SendVerificationEmail(user.Email, token); err != nil {
+				log.Printf("[ERROR] Email de vérification non envoyé à %s: %v", user.Email, err)
+			}
 		}()
 	}
 
@@ -164,7 +198,7 @@ func (s *authService) RegisterUser(req *models.RegisterRequest) (string, error) 
 }
 
 func (s *authService) LoginUser(req *models.LoginRequest) (string, string, error) {
-	user, err := s.repo.FindGlobalByEmail(req.Email)
+	user, err := s.repo.FindGlobalByEmail(NormalizeEmail(req.Email))
 	if err != nil {
 		return "", "", errors.New("identifiants incorrects")
 	}
@@ -179,19 +213,33 @@ func (s *authService) LoginUser(req *models.LoginRequest) (string, string, error
 }
 
 func (s *authService) LogoutUser(refreshToken string) error {
-	return s.repo.RevokeRefreshToken(refreshToken)
+	return s.repo.RevokeRefreshToken(tokens.Hash(refreshToken))
 }
 
+// RefreshAccessToken rotates a refresh token: the presented one must be a
+// genuine, unexpired, unrevoked refresh token (an access token is refused), and
+// it is revoked before a new pair is issued.
 func (s *authService) RefreshAccessToken(oldRefreshToken string) (string, string, error) {
-	storedToken, err := s.repo.GetRefreshToken(oldRefreshToken)
+	cfg, err := tokens.FromEnv()
 	if err != nil {
+		return "", "", err
+	}
+	subject, err := cfg.ParseRefresh(oldRefreshToken)
+	if err != nil {
+		return "", "", errors.New("session expirée")
+	}
+	hash := tokens.Hash(oldRefreshToken)
+	storedToken, err := s.repo.GetRefreshToken(hash)
+	if err != nil || storedToken.UserID != subject {
 		return "", "", errors.New("session expirée")
 	}
 	user, err := s.repo.FindUserByID(storedToken.UserID)
 	if err != nil {
 		return "", "", errors.New("user introuvable")
 	}
-	s.repo.RevokeRefreshToken(oldRefreshToken)
+	if err := s.repo.RevokeRefreshToken(hash); err != nil {
+		return "", "", err
+	}
 	return s.generateTokens(user)
 }
 
@@ -208,7 +256,7 @@ func (s *authService) VerifyEmail(token string) error {
 }
 
 func (s *authService) ForgotPassword(req *models.ForgotPasswordRequest) (string, error) {
-	user, err := s.repo.FindGlobalByEmail(req.Email)
+	user, err := s.repo.FindGlobalByEmail(NormalizeEmail(req.Email))
 	if err != nil {
 		return "", nil
 	}
@@ -221,7 +269,9 @@ func (s *authService) ForgotPassword(req *models.ForgotPasswordRequest) (string,
 	s.repo.CreatePasswordResetToken(pwdReset)
 
 	go func() {
-		s.email.SendPasswordResetEmail(user.Email, token)
+		if err := s.email.SendPasswordResetEmail(user.Email, token); err != nil {
+			log.Printf("[ERROR] Email de réinitialisation non envoyé à %s: %v", user.Email, err)
+		}
 	}()
 
 	return "", nil
@@ -254,6 +304,14 @@ func (s *authService) ResetPassword(req *models.ResetPasswordRequest) error {
 	s.repo.UpdateUserPassword(pwdResetToken.UserID, string(hashed))
 	s.repo.MarkPasswordResetTokenAsUsed(req.Token)
 	return nil
+}
+
+func (s *authService) UpgradeToDelivery(userID string) error {
+	role, err := s.repo.FindRoleBySlug("livreur")
+	if err != nil {
+		return errors.New("rôle livreur introuvable")
+	}
+	return s.repo.AssignRoleToUser(userID, role.ID)
 }
 
 // ChangePassword lets an authenticated user set a new password, verifying the
@@ -299,5 +357,10 @@ func (s *authService) DeleteAccount(userID string, req *models.DeleteAccountRequ
 	if err := s.repo.RevokeAllRefreshTokensForUser(userID); err != nil {
 		return err
 	}
-	return s.repo.DeleteUser(userID)
+	if err := s.repo.DeleteUser(userID); err != nil {
+		return err
+	}
+	// Right to erasure: the personal data held by user-service goes too.
+	go NotifyUserServiceErasure(userID)
+	return nil
 }
