@@ -23,9 +23,21 @@ func userServiceURL() string {
 	return "http://user-service:8087"
 }
 
+func reservationServiceURL() string {
+	if base := os.Getenv("RESERVATION_SERVICE_URL"); base != "" {
+		return base
+	}
+	return "http://reservation-service:8088"
+}
+
 // callUserService sends one internal call to user-service (X-Service-Key).
 func callUserService(method, path string, body []byte) error {
-	req, err := http.NewRequest(method, userServiceURL()+path, bytes.NewReader(body))
+	return callService("user-service", userServiceURL(), method, path, body)
+}
+
+// callService sends one internal call to another service (X-Service-Key).
+func callService(service, base, method, path string, body []byte) error {
+	req, err := http.NewRequest(method, base+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -37,7 +49,7 @@ func callUserService(method, path string, body []byte) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("user-service a retourné le status %d", resp.StatusCode)
+		return fmt.Errorf("%s a retourné le status %d", service, resp.StatusCode)
 	}
 	return nil
 }
@@ -53,19 +65,37 @@ func NotifyUserServiceProfileCreation(userID string) {
 }
 
 // NotifyUserServiceErasure demande à user-service d'effacer les données
-// personnelles d'un compte supprimé (droit à l'effacement), avec quelques
-// nouvelles tentatives espacées. Non bloquant (goroutine).
+// personnelles d'un compte supprimé (droit à l'effacement). Non bloquant
+// (goroutine).
 func NotifyUserServiceErasure(userID string) {
 	path := "/internal/profiles/" + url.PathEscape(userID)
+	retryErasure("user-service", userID, func() error {
+		return callUserService(http.MethodDelete, path, nil)
+	})
+}
+
+// NotifyReservationServiceErasure demande à reservation-service d'anonymiser
+// les réservations du compte, qui gardent sinon le nom et le téléphone. Non
+// bloquant (goroutine).
+func NotifyReservationServiceErasure(userID string) {
+	path := "/internal/customers/" + url.PathEscape(userID)
+	retryErasure("reservation-service", userID, func() error {
+		return callService("reservation-service", reservationServiceURL(), http.MethodDelete, path, nil)
+	})
+}
+
+// retryErasure tente un effacement à quelques reprises, de plus en plus
+// espacées, et signale celui qui reste à traiter à la main.
+func retryErasure(service, userID string, erase func() error) {
 	delay := time.Second
 	for attempt := 1; attempt <= erasureAttempts; attempt++ {
-		err := callUserService(http.MethodDelete, path, nil)
+		err := erase()
 		if err == nil {
 			return
 		}
-		log.Printf("[WARN] Effacement RGPD dans user-service (essai %d/%d): %v", attempt, erasureAttempts, err)
+		log.Printf("[WARN] Effacement RGPD dans %s (essai %d/%d): %v", service, attempt, erasureAttempts, err)
 		time.Sleep(delay)
 		delay *= 2
 	}
-	log.Printf("[ERROR] Données de l'utilisateur %s non effacées dans user-service: à traiter manuellement", userID)
+	log.Printf("[ERROR] Données de l'utilisateur %s non effacées dans %s: à traiter manuellement", userID, service)
 }
