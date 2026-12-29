@@ -369,7 +369,8 @@ func (s *authService) DeleteAccount(userID string, req *models.DeleteAccountRequ
 	if err := s.repo.DeleteUser(userID); err != nil {
 		return err
 	}
-	// Right to erasure: the personal data held by user-service goes too.
+	// Right to erasure: the personal data held by other services goes too.
 	go NotifyUserServiceErasure(userID)
+	go NotifyReservationServiceErasure(userID)
 	return nil
 }

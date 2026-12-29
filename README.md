@@ -235,6 +235,7 @@ docker compose up -d --build
 | `JWT_AUDIENCE`          | non        | Claim `aud` (défaut `goodfood-api`)                                            |
 | `FRANCHISE_SERVICE_URL` | non        | Défaut `http://franchise-service:8089`                                         |
 | `USER_SERVICE_URL`      | non        | Création du profil à l'inscription (défaut `http://user-service:8087`)         |
+| `RESERVATION_SERVICE_URL` | non     | Anonymisation des réservations à la suppression d'un compte (défaut `http://reservation-service:8088`) |
 | `SERVICE_API_KEY`       | oui        | Clé `X-Service-Key` exigée sur `/internal/*` et envoyée à `user-service`       |
 | `REDIS_URL`             | non        | Rate limit partagé entre réplicas (sinon en mémoire, par instance)             |
 | `TRUSTED_PROXIES`       | non        | CIDR autorisés à fournir `X-Forwarded-For` (défaut : réseaux privés)           |
