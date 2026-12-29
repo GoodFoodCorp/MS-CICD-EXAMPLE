@@ -22,7 +22,7 @@ func (r *authRepo) RevokeRefreshToken(token string) error {
 }
 
 // RevokeAllRefreshTokensForUser logs the user out everywhere — used after a
-// password change or account deletion.
+// password change or reset, and account deletion.
 func (r *authRepo) RevokeAllRefreshTokensForUser(userID string) error {
 	return r.db.Model(&models.RefreshToken{}).Where("user_id = ? AND revoked = ?", userID, false).Update("revoked", true).Error
 }
