@@ -39,9 +39,41 @@ func TestAuthService_PasswordResetFlow(t *testing.T) {
 		repo.On("GetPasswordResetToken", "tok").Return(&models.PasswordResetToken{UserID: "U1"}, nil).Once()
 		repo.On("FindUserByID", "U1").Return(&models.User{Password: string(oldHash)}, nil).Once()
 		repo.On("UpdateUserPassword", "U1", mock.Anything).Return(nil).Once()
+		repo.On("RevokeAllRefreshTokensForUser", "U1").Return(nil).Once()
 		repo.On("MarkPasswordResetTokenAsUsed", "tok").Return(nil).Once()
 		assert.NoError(t, srv.ResetPassword(req))
+		repo.AssertExpectations(t)
 	})
+}
+
+// Un échec d'écriture ne doit jamais passer pour une réinitialisation réussie.
+func TestAuthService_ResetPassword_WriteFailures(t *testing.T) {
+	oldHash, _ := bcrypt.GenerateFromPassword([]byte("OldPass123"), bcrypt.MinCost)
+	req := &models.ResetPasswordRequest{Token: "tok", NewPassword: "NewPass123", ConfirmPassword: "NewPass123"}
+
+	for _, failing := range []string{"UpdateUserPassword", "RevokeAllRefreshTokensForUser", "MarkPasswordResetTokenAsUsed"} {
+		t.Run(failing, func(t *testing.T) {
+			repo := new(MockAuthRepository)
+			srv := services.NewAuthService(repo, new(MockEmailService))
+			result := func(method string) error {
+				if method == failing {
+					return errors.New("écriture impossible")
+				}
+				return nil
+			}
+			repo.On("GetPasswordResetToken", "tok").Return(&models.PasswordResetToken{UserID: "U1"}, nil)
+			repo.On("FindUserByID", "U1").Return(&models.User{Password: string(oldHash)}, nil)
+			repo.On("UpdateUserPassword", "U1", mock.Anything).Return(result("UpdateUserPassword"))
+			repo.On("RevokeAllRefreshTokensForUser", "U1").Return(result("RevokeAllRefreshTokensForUser")).Maybe()
+			repo.On("MarkPasswordResetTokenAsUsed", "tok").Return(result("MarkPasswordResetTokenAsUsed")).Maybe()
+
+			assert.ErrorContains(t, srv.ResetPassword(req), "écriture impossible")
+			if failing != "MarkPasswordResetTokenAsUsed" {
+				// Le lien reste utilisable pour réessayer.
+				repo.AssertNotCalled(t, "MarkPasswordResetTokenAsUsed", "tok")
+			}
+		})
+	}
 }
 
 func TestAuthService_ChangePassword(t *testing.T) {

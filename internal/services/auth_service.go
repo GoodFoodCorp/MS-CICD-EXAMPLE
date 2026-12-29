@@ -300,10 +300,19 @@ func (s *authService) ResetPassword(req *models.ResetPasswordRequest) error {
 		return errors.New("vous ne pouvez pas réutiliser votre ancien mot de passe")
 	}
 
-	hashed, _ := bcrypt.GenerateFromPassword([]byte(req.NewPassword), 12)
-	s.repo.UpdateUserPassword(pwdResetToken.UserID, string(hashed))
-	s.repo.MarkPasswordResetTokenAsUsed(req.Token)
-	return nil
+	hashed, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), 12)
+	if err != nil {
+		return err
+	}
+	if err := s.repo.UpdateUserPassword(pwdResetToken.UserID, string(hashed)); err != nil {
+		return err
+	}
+	// Comme au changement de mot de passe : les sessions ouvertes sont fermées.
+	if err := s.repo.RevokeAllRefreshTokensForUser(pwdResetToken.UserID); err != nil {
+		return err
+	}
+	// Consommé en dernier, pour que le lien reste utilisable après un échec.
+	return s.repo.MarkPasswordResetTokenAsUsed(req.Token)
 }
 
 func (s *authService) UpgradeToDelivery(userID string) error {
